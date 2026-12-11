@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,7 +89,8 @@ func codexDir() string {
 	return filepath.Join(home, ".codex")
 }
 
-func bundledCatalog() (object, error) {
+// codexCatalog is the catalog bundled with the installed Codex and the models of the subscription it lacks.
+func codexCatalog() (object, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "codex", "debug", "models", "--bundled")
@@ -101,10 +104,60 @@ func bundledCatalog() (object, error) {
 	if err = json.Unmarshal(b, &c); err != nil {
 		return nil, err
 	}
-	if len(arr(c["models"])) == 0 {
+	models := arr(c["models"])
+	if len(models) == 0 {
 		return nil, fmt.Errorf("Codex returned an empty catalog")
 	}
+	known := map[string]bool{}
+	for _, m := range models {
+		known[str(obj(m)["slug"])] = true
+	}
+	for _, m := range subscriptionModels(ctx) {
+		if !known[str(obj(m)["slug"])] {
+			models = append(models, m)
+		}
+	}
+	c["models"] = models
 	return c, nil
+}
+
+var subscriptionModelsURL = "https://chatgpt.com/backend-api/codex/models"
+
+// subscriptionModels lists what the ChatGPT backend offers this login to the installed Codex:
+// a model released after that Codex was built is not in its bundled catalog.
+// Nothing is returned without a ChatGPT login or a connection.
+func subscriptionModels(ctx context.Context) []any {
+	out, err := exec.CommandContext(ctx, "codex", "--version").Output()
+	fields := strings.Fields(string(out))
+	if err != nil || len(fields) == 0 {
+		return nil
+	}
+	raw, _ := os.ReadFile(filepath.Join(codexDir(), "auth.json"))
+	var auth struct {
+		Tokens struct {
+			AccessToken string `json:"access_token"`
+			AccountID   string `json:"account_id"`
+		} `json:"tokens"`
+	}
+	if json.Unmarshal(raw, &auth) != nil || auth.Tokens.AccessToken == "" {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", subscriptionModelsURL+"?client_version="+url.QueryEscape(fields[len(fields)-1]), nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+auth.Tokens.AccessToken)
+	req.Header.Set("ChatGPT-Account-ID", auth.Tokens.AccountID)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer res.Body.Close()
+	var list object
+	if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&list) != nil {
+		return nil
+	}
+	return arr(list["models"])
 }
 
 func makeCatalog(base object, c Config) (object, error) {
@@ -195,7 +248,7 @@ func codexConfigStatus(path string, c Config) (string, error) {
 	if err != nil || json.Unmarshal(raw, &actual) != nil {
 		return "model catalog is missing or invalid", nil
 	}
-	base, err := bundledCatalog()
+	base, err := codexCatalog()
 	if err != nil {
 		return "", fmt.Errorf("cannot check installed Codex model defaults")
 	}
@@ -230,7 +283,7 @@ func syncCodex(path string, c Config, force bool) error {
 			return fmt.Errorf("existing custom model_catalog_json must be merged manually before sync")
 		}
 	}
-	base, err := bundledCatalog()
+	base, err := codexCatalog()
 	if err != nil {
 		return err
 	}

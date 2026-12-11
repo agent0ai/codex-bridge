@@ -47,7 +47,7 @@ func (b *bridge) isBuiltin(model string) (bool, error) {
 		return true, nil
 	}
 	b.builtins = nil
-	base, err := bundledCatalog()
+	base, err := codexCatalog()
 	if err != nil {
 		return false, err
 	}

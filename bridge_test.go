@@ -1176,3 +1176,34 @@ func TestCacheUsageAccounting(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogAddsSubscriptionModels(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CODEX_HOME", dir)
+	script := "#!/bin/sh\ncase \"$*\" in\n  'debug models --bundled') printf '%s' '{\"models\":[{\"slug\":\"builtin\"}]}' ;;\n  --version) echo codex-cli 1.2.3 ;;\n  *) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"tokens":{"access_token":"secret","account_id":"account"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("client_version") != "1.2.3" || r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("ChatGPT-Account-ID") != "account" {
+			w.WriteHeader(401)
+			return
+		}
+		fmt.Fprint(w, `{"models":[{"slug":"new"},{"slug":"builtin","remote":true}]}`)
+	}))
+	defer server.Close()
+	old := subscriptionModelsURL
+	subscriptionModelsURL = server.URL
+	defer func() { subscriptionModelsURL = old }()
+	catalog, err := codexCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := json.Marshal(catalog); string(got) != `{"models":[{"slug":"builtin"},{"slug":"new"}]}` {
+		t.Fatal(string(got))
+	}
+}
